@@ -177,6 +177,12 @@
             <option value="yes">Money Lost Only</option>
             <option value="no">No Money Lost</option>
           </select>
+
+          <select id="sourceFilter" class="px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-600">
+            <option value="all">All Sources</option>
+            <option value="Index 1">Index 1</option>
+            <option value="Index 2">Index 2</option>
+          </select>
         </div>
       </div>
 
@@ -310,10 +316,15 @@
       </div>
       <form id="settingsForm" class="p-5 space-y-4 text-sm">
         <div>
-          <label for="apiUrlInput" class="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">Google Apps Script Web App URL (Optional)</label>
+          <label for="apiUrlInput" class="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">Google Apps Script Web App URL #1 (Index 1)</label>
           <input id="apiUrlInput" type="url" placeholder="https://script.google.com/macros/s/.../exec"
             class="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600" />
-          <p class="text-xs text-slate-500 mt-1">Connects this admin panel to your Google Sheet across all devices.</p>
+        </div>
+        <div>
+          <label for="apiUrl2Input" class="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">Google Apps Script Web App URL #2 (Index 2)</label>
+          <input id="apiUrl2Input" type="url" placeholder="https://script.google.com/macros/s/.../exec"
+            class="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-600" />
+          <p class="text-xs text-slate-500 mt-1">Connects this admin panel to both Google Sheets across all devices.</p>
         </div>
         <div>
           <label for="apiTokenInput" class="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-1">Apps Script Admin Token (Optional)</label>
@@ -578,6 +589,7 @@ function doGet(e) {
       settings: {
         pin: 'admin123',
         apiUrl: 'https://script.google.com/macros/s/AKfycbynxSr__hqBJ3steGG7VpaNdXfs2pDV612ECHhN5IKJGGcIKHzIW1v5Ek8VTjFE289NRg/exec',
+        apiUrl2: 'https://script.google.com/macros/s/AKfycbwEzgcsuzxs497fKRsI70qssI7uzhmUFmo5A8C7AxlSjKMlfIloxjeCywKYbR9jLmOI4Q/exec',
         apiToken: ''
       },
       activeRef: null,
@@ -670,15 +682,21 @@ function doGet(e) {
     }
 
     function loadInitialData() {
+      const defaultApiUrl2 = 'https://script.google.com/macros/s/AKfycbwEzgcsuzxs497fKRsI70qssI7uzhmUFmo5A8C7AxlSjKMlfIloxjeCywKYbR9jLmOI4Q/exec';
       const savedSettings = safeStorageGet(SETTINGS_KEY, null);
       if (savedSettings && typeof savedSettings === 'object') {
         state.settings = Object.assign({}, state.settings, savedSettings);
+        if (savedSettings.apiUrl2 === undefined) {
+          state.settings.apiUrl2 = defaultApiUrl2;
+          safeStorageSet(SETTINGS_KEY, state.settings);
+        }
       }
 
+      const hasAnyApi = Boolean(state.settings.apiUrl || state.settings.apiUrl2);
       const savedSubs = safeStorageGet(STORAGE_KEY, null);
       if (Array.isArray(savedSubs) && savedSubs.length > 0) {
         state.submissions = savedSubs;
-      } else if (!state.settings.apiUrl) {
+      } else if (!hasAnyApi) {
         state.submissions = SAMPLE_SUBMISSIONS.slice();
         safeStorageSet(STORAGE_KEY, state.submissions);
       } else {
@@ -694,22 +712,40 @@ function doGet(e) {
       document.getElementById('appsScriptSnippet').textContent = APPS_SCRIPT_CODE;
       updateSyncBadge();
       renderAll();
-      if (state.settings.apiUrl) {
+      if (hasAnyApi) {
         syncFromRemote();
       }
     }
 
     function updateSyncBadge() {
       const badge = document.getElementById('syncBadge');
-      if (state.settings.apiUrl) {
-        badge.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> Google Sheet Connected';
+      const count = [state.settings.apiUrl, state.settings.apiUrl2].filter(Boolean).length;
+      if (count > 0) {
+        badge.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span> ${count} Google Sheet${count > 1 ? 's' : ''} Connected`;
       } else {
         badge.innerHTML = '<span class="w-1.5 h-1.5 rounded-full bg-sky-300"></span> Local Browser Storage';
       }
     }
 
+    async function fetchSheetSource(apiUrl, sourceLabel) {
+      const url = new URL(apiUrl);
+      if (state.settings.apiToken) {
+        url.searchParams.set('token', state.settings.apiToken);
+      }
+      const res = await fetch(url.toString(), { method: 'GET' });
+      const json = await res.json();
+      if (!json.ok) throw new Error(json.error || 'Failed to fetch');
+      return (Array.isArray(json.submissions) ? json.submissions : []).map(item =>
+        Object.assign({}, item, { _sourceLabel: sourceLabel })
+      );
+    }
+
     async function syncFromRemote() {
-      if (!state.settings.apiUrl) {
+      const sources = [];
+      if (state.settings.apiUrl) sources.push({ url: state.settings.apiUrl, label: 'Index 1' });
+      if (state.settings.apiUrl2) sources.push({ url: state.settings.apiUrl2, label: 'Index 2' });
+
+      if (sources.length === 0) {
         const local = safeStorageGet(STORAGE_KEY, []);
         if (Array.isArray(local) && local.length > 0) {
           state.submissions = local;
@@ -719,22 +755,35 @@ function doGet(e) {
         return;
       }
 
-      try {
-        const url = new URL(state.settings.apiUrl);
-        if (state.settings.apiToken) {
-          url.searchParams.set('token', state.settings.apiToken);
+      const results = await Promise.allSettled(
+        sources.map(src => fetchSheetSource(src.url, src.label))
+      );
+      const merged = [];
+      const errors = [];
+      results.forEach((r, idx) => {
+        if (r.status === 'fulfilled') {
+          merged.push(...r.value);
+        } else {
+          errors.push(`${sources[idx].label}: ${r.reason ? r.reason.message : 'Failed'}`);
         }
-        const res = await fetch(url.toString(), { method: 'GET' });
-        const json = await res.json();
-        if (!json.ok) throw new Error(json.error || 'Failed to fetch');
-        if (Array.isArray(json.submissions)) {
-          state.submissions = json.submissions;
-          safeStorageSet(STORAGE_KEY, state.submissions);
-          renderAll();
-          showToast(`Synced ${json.submissions.length} submissions from Google Sheet`, 'success');
+      });
+
+      if (errors.length < sources.length) {
+        merged.sort((a, b) => {
+          const ta = new Date(a.submittedAt || 0).getTime() || 0;
+          const tb = new Date(b.submittedAt || 0).getTime() || 0;
+          return tb - ta;
+        });
+        state.submissions = merged;
+        safeStorageSet(STORAGE_KEY, state.submissions);
+        renderAll();
+        if (errors.length === 0) {
+          showToast(`Synced ${merged.length} submissions from ${sources.length} Google Sheet(s)`, 'success');
+        } else {
+          showToast(`Synced ${merged.length} submissions (${errors.join('; ')})`, 'warning');
         }
-      } catch (err) {
-        showToast('Sync failed: ' + err.message, 'error');
+      } else {
+        showToast('Sync failed: ' + errors.join('; '), 'error');
       }
     }
 
@@ -743,12 +792,14 @@ function doGet(e) {
       const cat = document.getElementById('categoryFilter').value;
       const status = document.getElementById('statusFilter').value;
       const money = document.getElementById('moneyFilter').value;
+      const src = document.getElementById('sourceFilter').value;
 
       return state.submissions.filter(item => {
         if (cat !== 'all' && item.category !== cat) return false;
         if (status !== 'all' && (item.status || 'New') !== status) return false;
         if (money === 'yes' && item.moneyLostFlag !== 'Yes') return false;
         if (money === 'no' && item.moneyLostFlag === 'Yes') return false;
+        if (src !== 'all' && (item._sourceLabel || 'Index 1') !== src) return false;
 
         if (q) {
           const hay = [
@@ -832,7 +883,10 @@ function doGet(e) {
         return `
           <tr class="hover:bg-slate-50/90 transition cursor-pointer" data-ref="${escapeHtml(item.refNum)}">
             <td class="py-3.5 px-4 align-top">
-              <div class="font-bold text-slate-900">#${escapeHtml(item.refNum || '—')}</div>
+              <div class="flex items-center gap-1.5">
+                <span class="font-bold text-slate-900">#${escapeHtml(item.refNum || '—')}</span>
+                <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-600">${escapeHtml(item._sourceLabel || 'Index 1')}</span>
+              </div>
               <div class="text-xs text-slate-500 mt-0.5">${escapeHtml(formatDate(item.submittedAt))}</div>
             </td>
             <td class="py-3.5 px-4 align-top max-w-[220px]">
@@ -923,6 +977,7 @@ function doGet(e) {
             ${fieldItem('Category', item.category)}
             ${fieldItem('Subcategory', item.subcategory)}
             ${fieldItem('Filing For', item.filingFor)}
+            ${fieldItem('Source Link', item._sourceLabel || 'Index 1')}
           </div>
           <div class="bg-amber-50/70 border border-amber-200 rounded-xl p-3.5">
             <div class="text-[11px] font-bold uppercase tracking-wider text-amber-800 mb-1">Comments / Narrative Description</div>
@@ -1105,7 +1160,7 @@ function doGet(e) {
       document.getElementById('lockScreen').classList.remove('hidden');
     });
 
-    ['searchInput', 'categoryFilter', 'statusFilter', 'moneyFilter'].forEach(id => {
+    ['searchInput', 'categoryFilter', 'statusFilter', 'moneyFilter', 'sourceFilter'].forEach(id => {
       document.getElementById(id).addEventListener('input', renderTable);
       document.getElementById(id).addEventListener('change', renderTable);
     });
@@ -1198,6 +1253,7 @@ function doGet(e) {
 
     document.getElementById('settingsBtn').addEventListener('click', () => {
       document.getElementById('apiUrlInput').value = state.settings.apiUrl || '';
+      document.getElementById('apiUrl2Input').value = state.settings.apiUrl2 || '';
       document.getElementById('apiTokenInput').value = state.settings.apiToken || '';
       document.getElementById('newPinInput').value = '';
       document.getElementById('settingsModal').classList.remove('hidden');
@@ -1213,6 +1269,7 @@ function doGet(e) {
     document.getElementById('settingsForm').addEventListener('submit', (e) => {
       e.preventDefault();
       state.settings.apiUrl = document.getElementById('apiUrlInput').value.trim();
+      state.settings.apiUrl2 = document.getElementById('apiUrl2Input').value.trim();
       state.settings.apiToken = document.getElementById('apiTokenInput').value.trim();
       const newPin = document.getElementById('newPinInput').value.trim();
       if (newPin) state.settings.pin = newPin;
@@ -1220,6 +1277,7 @@ function doGet(e) {
       updateSyncBadge();
       document.getElementById('settingsModal').classList.add('hidden');
       showToast('Settings saved', 'success');
+      syncFromRemote();
     });
 
     document.getElementById('setupBtn').addEventListener('click', () => {
